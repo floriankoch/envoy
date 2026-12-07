@@ -92,11 +92,10 @@ BORINGSSL_TEST_P(SslIntegrationTest, UnknownSslAlert) {
 // supplied explicitly (IPv6).
 TEST_P(SslIntegrationTest, StatsTagExtraction) {
   // Exercise both stats modes without doubling the test matrix: the two IP versions run the
-  // server in different modes. The mode is read during server initialization, before the runtime
-  // loader exists, so it has to be set directly rather than with addRuntimeOverride().
+  // server in different modes.
   const bool explicit_tags = version_ == Network::Address::IpVersion::v6;
-  Runtime::maybeSetRuntimeGuard("envoy.reloadable_features.enable_stats_explicit_tags",
-                                explicit_tags);
+  config_helper_.addRuntimeOverride("envoy.restart_features.enable_stats_explicit_tags",
+                                    explicit_tags ? "true" : "false");
 
   // Configure TLS to use specific parameters so the exact metrics the test expects are created.
   // TLSv1.3 doesn't allow specifying the cipher suites, so use TLSv1.2 to force a specific cipher
@@ -158,6 +157,10 @@ TEST_P(SslIntegrationTest, StatsTagExtraction) {
     expected_counters[absl::StrCat("cluster.cluster_0.", entry.first)] = {
         absl::StrCat("cluster.", entry.second.first), entry.second.second};
   }
+
+  // Envoy signs with its certificate on the listener only: it has no client certificate.
+  expected_counters[listenerStatPrefix("ssl.local_sigalgs.rsa_pss_rsae_sha256")] = {
+      "listener.ssl.local_sigalgs", {{"envoy.ssl_sigalg", "rsa_pss_rsae_sha256"}}};
 
   // The cipher suite extractor is written as two rules for listener and cluster, and they don't
   // match unfortunately, but it's left this way for backwards compatibility.
@@ -505,11 +508,6 @@ typed_config:
   "@type": type.googleapis.com/test.common.config.DummyConfig
   )EOF"),
                             *custom_validator_config);
-  auto* cert_validator_factory =
-      Registry::FactoryRegistry<Extensions::TransportSockets::Tls::CertValidatorFactory>::
-          getFactory("envoy.tls.cert_validator.timed_cert_validator");
-  static_cast<Extensions::TransportSockets::Tls::TimedCertValidatorFactory*>(cert_validator_factory)
-      ->resetForTest();
   initialize();
   Network::Address::InstanceConstSharedPtr address = getSslAddress(version_, lookupPort("http"));
   auto client_transport_socket_factory_ptr = createClientSslTransportSocketFactory(
@@ -559,18 +557,19 @@ typed_config:
   "@type": type.googleapis.com/test.common.config.DummyConfig
   )EOF"),
                             *custom_validator_config);
-  auto* cert_validator_factory =
-      Registry::FactoryRegistry<Extensions::TransportSockets::Tls::CertValidatorFactory>::
-          getFactory("envoy.tls.cert_validator.timed_cert_validator");
-  static_cast<Extensions::TransportSockets::Tls::TimedCertValidatorFactory*>(cert_validator_factory)
-      ->resetForTest();
-  static_cast<Extensions::TransportSockets::Tls::TimedCertValidatorFactory*>(cert_validator_factory)
-      ->setValidationTimeOutMs(std::chrono::milliseconds(1000));
   initialize();
   Network::Address::InstanceConstSharedPtr address = getSslAddress(version_, lookupPort("http"));
   auto client_transport_socket_factory_ptr = createClientSslTransportSocketFactory(
       ClientSslTransportOptions().setCustomCertValidatorConfig(custom_validator_config.get()),
       *context_manager_, *api_, &server_factory_context_.serverScope());
+  Envoy::Ssl::ClientContextSharedPtr client_ssl_ctx =
+      static_cast<Extensions::TransportSockets::Tls::ClientSslSocketFactory&>(
+          *client_transport_socket_factory_ptr)
+          .sslCtx();
+  auto& cert_validator = static_cast<Extensions::TransportSockets::Tls::TimedCertValidator&>(
+      ContextImplPeer::getMutableCertValidator(
+          static_cast<Extensions::TransportSockets::Tls::ClientContextImpl&>(*client_ssl_ctx)));
+  cert_validator.updateValidationTimeOutMs(TestUtility::DefaultTimeout);
   Network::ClientConnectionPtr connection = dispatcher_->createClientConnection(
       address, Network::Address::InstanceConstSharedPtr(),
       client_transport_socket_factory_ptr->createTransportSocket({}, nullptr), nullptr, nullptr);
@@ -583,17 +582,12 @@ typed_config:
   while (socket->state() == Ssl::SocketState::HandshakeWaitingForConnectionData) {
     dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
   }
-  Envoy::Ssl::ClientContextSharedPtr client_ssl_ctx =
-      static_cast<Extensions::TransportSockets::Tls::ClientSslSocketFactory&>(
-          *client_transport_socket_factory_ptr)
-          .sslCtx();
-  auto& cert_validator = static_cast<const Extensions::TransportSockets::Tls::TimedCertValidator&>(
-      ContextImplPeer::getCertValidator(
-          static_cast<Extensions::TransportSockets::Tls::ClientContextImpl&>(*client_ssl_ctx)));
+  ASSERT_TRUE(cert_validator.validationStarted());
   EXPECT_TRUE(cert_validator.validationPending());
   ASSERT_EQ(connection->state(), Network::Connection::State::Open);
   connection->close(Network::ConnectionCloseType::NoFlush);
   connection.reset();
+  cert_validator.updateValidationTimeOutMs(std::chrono::milliseconds(0));
   while (cert_validator.validationPending()) {
     dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
   }
@@ -609,18 +603,19 @@ typed_config:
   "@type": type.googleapis.com/test.common.config.DummyConfig
   )EOF"),
                             *custom_validator_config);
-  auto* cert_validator_factory =
-      Registry::FactoryRegistry<Extensions::TransportSockets::Tls::CertValidatorFactory>::
-          getFactory("envoy.tls.cert_validator.timed_cert_validator");
-  static_cast<Extensions::TransportSockets::Tls::TimedCertValidatorFactory*>(cert_validator_factory)
-      ->resetForTest();
-  static_cast<Extensions::TransportSockets::Tls::TimedCertValidatorFactory*>(cert_validator_factory)
-      ->setValidationTimeOutMs(std::chrono::milliseconds(1000));
   initialize();
   Network::Address::InstanceConstSharedPtr address = getSslAddress(version_, lookupPort("http"));
   auto client_transport_socket_factory_ptr = createClientSslTransportSocketFactory(
       ClientSslTransportOptions().setCustomCertValidatorConfig(custom_validator_config.get()),
       *context_manager_, *api_, &server_factory_context_.serverScope());
+  Envoy::Ssl::ClientContextSharedPtr client_ssl_ctx =
+      static_cast<Extensions::TransportSockets::Tls::ClientSslSocketFactory&>(
+          *client_transport_socket_factory_ptr)
+          .sslCtx();
+  auto& cert_validator = static_cast<Extensions::TransportSockets::Tls::TimedCertValidator&>(
+      ContextImplPeer::getMutableCertValidator(
+          static_cast<Extensions::TransportSockets::Tls::ClientContextImpl&>(*client_ssl_ctx)));
+  cert_validator.updateValidationTimeOutMs(TestUtility::DefaultTimeout);
   Network::ClientConnectionPtr connection = dispatcher_->createClientConnection(
       address, Network::Address::InstanceConstSharedPtr(),
       client_transport_socket_factory_ptr->createTransportSocket({}, nullptr), nullptr, nullptr);
@@ -633,16 +628,11 @@ typed_config:
   while (socket->state() == Ssl::SocketState::HandshakeWaitingForConnectionData) {
     dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
   }
-  Envoy::Ssl::ClientContextSharedPtr client_ssl_ctx =
-      static_cast<Extensions::TransportSockets::Tls::ClientSslSocketFactory&>(
-          *client_transport_socket_factory_ptr)
-          .sslCtx();
-  auto& cert_validator = static_cast<const Extensions::TransportSockets::Tls::TimedCertValidator&>(
-      ContextImplPeer::getCertValidator(
-          static_cast<Extensions::TransportSockets::Tls::ClientContextImpl&>(*client_ssl_ctx)));
+  ASSERT_TRUE(cert_validator.validationStarted());
   EXPECT_TRUE(cert_validator.validationPending());
   ASSERT_EQ(connection->state(), Network::Connection::State::Open);
   connection->close(Network::ConnectionCloseType::NoFlush);
+  cert_validator.updateValidationTimeOutMs(std::chrono::milliseconds(0));
   while (cert_validator.validationPending()) {
     dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
   }

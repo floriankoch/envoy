@@ -429,12 +429,12 @@ TEST_P(QuicHttpIntegrationTest, MimicNatRebinding) {
   auto option = std::make_shared<Network::MockSocketOption>();
   EXPECT_CALL(*option, setOption(_, _))
       .WillRepeatedly(
-          Invoke([](Network::Socket&, envoy::config::core::v3::SocketOption::SocketState state) {
+          [](Network::Socket&, envoy::config::core::v3::SocketOption::SocketState state) {
             if (state == envoy::config::core::v3::SocketOption::STATE_LISTENING) {
               return false;
             }
             return true;
-          }));
+          });
   auto options = std::make_shared<Network::Socket::Options>();
   options->push_back(option);
   quic_connection_->switchConnectionSocket(
@@ -903,33 +903,27 @@ typed_config:
                             *custom_validator_config);
   ssl_client_option_.setCustomCertValidatorConfig(custom_validator_config.get());
 
-  // Change the configured cert validation to defer 3s * TIMEOUT_FACTOR.
-  auto* cert_validator_factory =
-      Registry::FactoryRegistry<Extensions::TransportSockets::Tls::CertValidatorFactory>::
-          getFactory("envoy.tls.cert_validator.timed_cert_validator");
-  static_cast<Extensions::TransportSockets::Tls::TimedCertValidatorFactory*>(cert_validator_factory)
-      ->resetForTest();
-  static_cast<Extensions::TransportSockets::Tls::TimedCertValidatorFactory*>(cert_validator_factory)
-      ->setValidationTimeOutMs(std::chrono::milliseconds(3000 * TIMEOUT_FACTOR));
   initialize();
-  static_cast<Extensions::TransportSockets::Tls::TimedCertValidatorFactory*>(cert_validator_factory)
-      ->setExpectedPeerAddress(fmt::format(
-          "{}:{}", Network::Test::getLoopbackAddressUrlString(version_), lookupPort("http")));
-  // Change the handshake timeout to be 1500ms * TIMEOUT_FACTOR to fail the handshake while the cert
+  Envoy::Ssl::ClientContextSharedPtr client_ssl_ctx = transport_socket_factory_->sslCtx();
+  auto& cert_validator = static_cast<Extensions::TransportSockets::Tls::TimedCertValidator&>(
+      ContextImplPeer::getMutableCertValidator(
+          static_cast<Extensions::TransportSockets::Tls::ClientContextImpl&>(*client_ssl_ctx)));
+  // Defer cert validation with a generous timeout so it remains pending until after disconnect.
+  cert_validator.updateValidationTimeOutMs(TestUtility::DefaultTimeout);
+  cert_validator.setExpectedPeerAddress(fmt::format(
+      "{}:{}", Network::Test::getLoopbackAddressUrlString(version_), lookupPort("http")));
+  // Once cert validation starts, shorten the handshake timeout so the handshake fails while cert
   // validation is pending.
-  quic::QuicTime::Delta connect_timeout =
-      quic::QuicTime::Delta::FromMilliseconds(1500 * TIMEOUT_FACTOR);
-  auto& persistent_info = static_cast<PersistentQuicInfoImpl&>(*quic_connection_persistent_info_);
-  persistent_info.quic_config_.set_max_idle_time_before_crypto_handshake(connect_timeout);
-  persistent_info.quic_config_.set_max_time_before_crypto_handshake(connect_timeout);
+  cert_validator.setOnValidationStartedCallback([this]() {
+    quic::QuicTime::Delta connect_timeout = quic::QuicTime::Delta::FromMilliseconds(1);
+    quic_connection_->SetNetworkTimeouts(connect_timeout, connect_timeout);
+  });
   codec_client_ = makeRawHttpConnection(makeClientConnection(lookupPort("http")), std::nullopt);
   EXPECT_TRUE(codec_client_->disconnected());
 
-  Envoy::Ssl::ClientContextSharedPtr client_ssl_ctx = transport_socket_factory_->sslCtx();
-  auto& cert_validator = static_cast<const Extensions::TransportSockets::Tls::TimedCertValidator&>(
-      ContextImplPeer::getCertValidator(
-          static_cast<Extensions::TransportSockets::Tls::ClientContextImpl&>(*client_ssl_ctx)));
+  ASSERT_TRUE(cert_validator.validationStarted());
   EXPECT_TRUE(cert_validator.validationPending());
+  cert_validator.updateValidationTimeOutMs(std::chrono::milliseconds(0));
   while (cert_validator.validationPending()) {
     dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
   }
@@ -945,31 +939,26 @@ typed_config:
   )EOF"),
                             *custom_validator_config);
   ssl_client_option_.setCustomCertValidatorConfig(custom_validator_config.get());
-  // Change the configured cert validation to defer 3s * TIMEOUT_FACTOR.
-  auto cert_validator_factory =
-      Registry::FactoryRegistry<Extensions::TransportSockets::Tls::CertValidatorFactory>::
-          getFactory("envoy.tls.cert_validator.timed_cert_validator");
-  static_cast<Extensions::TransportSockets::Tls::TimedCertValidatorFactory*>(cert_validator_factory)
-      ->resetForTest();
-  static_cast<Extensions::TransportSockets::Tls::TimedCertValidatorFactory*>(cert_validator_factory)
-      ->setValidationTimeOutMs(std::chrono::milliseconds(3000 * TIMEOUT_FACTOR));
   initialize();
-  // Change the handshake timeout to be 1500ms * TIMEOUT_FACTOR to fail the handshake while the cert
+  Envoy::Ssl::ClientContextSharedPtr client_ssl_ctx = transport_socket_factory_->sslCtx();
+  auto& cert_validator = static_cast<Extensions::TransportSockets::Tls::TimedCertValidator&>(
+      ContextImplPeer::getMutableCertValidator(
+          static_cast<Extensions::TransportSockets::Tls::ClientContextImpl&>(*client_ssl_ctx)));
+  // Defer cert validation with a generous timeout so it remains pending until after teardown.
+  cert_validator.updateValidationTimeOutMs(TestUtility::DefaultTimeout);
+  // Once cert validation starts, shorten the handshake timeout so the handshake fails while cert
   // validation is pending.
-  quic::QuicTime::Delta connect_timeout =
-      quic::QuicTime::Delta::FromMilliseconds(1500 * TIMEOUT_FACTOR);
-  auto& persistent_info = static_cast<PersistentQuicInfoImpl&>(*quic_connection_persistent_info_);
-  persistent_info.quic_config_.set_max_idle_time_before_crypto_handshake(connect_timeout);
-  persistent_info.quic_config_.set_max_time_before_crypto_handshake(connect_timeout);
+  cert_validator.setOnValidationStartedCallback([this]() {
+    quic::QuicTime::Delta connect_timeout = quic::QuicTime::Delta::FromMilliseconds(1);
+    quic_connection_->SetNetworkTimeouts(connect_timeout, connect_timeout);
+  });
   codec_client_ = makeRawHttpConnection(makeClientConnection(lookupPort("http")), std::nullopt);
   EXPECT_TRUE(codec_client_->disconnected());
 
-  Envoy::Ssl::ClientContextSharedPtr client_ssl_ctx = transport_socket_factory_->sslCtx();
-  auto& cert_validator = static_cast<const Extensions::TransportSockets::Tls::TimedCertValidator&>(
-      ContextImplPeer::getCertValidator(
-          static_cast<Extensions::TransportSockets::Tls::ClientContextImpl&>(*client_ssl_ctx)));
+  ASSERT_TRUE(cert_validator.validationStarted());
   EXPECT_TRUE(cert_validator.validationPending());
   codec_client_.reset();
+  cert_validator.updateValidationTimeOutMs(std::chrono::milliseconds(0));
   while (cert_validator.validationPending()) {
     dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
   }
@@ -1428,6 +1417,19 @@ public:
     QuicHttpIntegrationTest::initialize();
   }
 
+  // Waits for the workers to apply `in_place_updates` in place updates and for the filter chains
+  // they replaced to finish draining. The main thread starts the drain before it counts any worker
+  // acknowledging the update, so the drain gauge has already risen once the counter reaches the
+  // target. Waiting for the gauge itself to rise can miss its drain_time_ window.
+  void waitForInplaceUpdateDrained(uint32_t in_place_updates) {
+    test_server_->waitForCounter("listener_manager.listener_in_place_updated",
+                                 Ge(in_place_updates));
+    const uint32_t listener_creations = 1 + in_place_updates;
+    test_server_->waitForCounter("listener_manager.listener_create_success",
+                                 Ge(listener_creations * concurrency_));
+    test_server_->waitForGauge("listener_manager.total_filter_chains_draining", Eq(0));
+  }
+
   void makeRequestAndWaitForResponse(IntegrationCodecClient& codec_client) {
     IntegrationStreamDecoderPtr response =
         codec_client.makeHeaderOnlyRequest(default_request_headers_);
@@ -1460,9 +1462,7 @@ TEST_P(QuicInplaceLdsIntegrationTest, ReloadConfigUpdateNonDefaultFilterChain) {
       });
 
   new_config_helper.setLds("1");
-  test_server_->waitForCounter("listener_manager.listener_in_place_updated", Ge(1));
-  test_server_->waitForGauge("listener_manager.total_filter_chains_draining", Ge(1));
-  test_server_->waitForGauge("listener_manager.total_filter_chains_draining", Eq(0));
+  waitForInplaceUpdateDrained(1);
   makeRequestAndWaitForResponse(*codec_client_0);
   EXPECT_TRUE(codec_client_1->sawGoAway());
   codec_client_1->close();
@@ -1502,10 +1502,7 @@ TEST_P(QuicInplaceLdsIntegrationTest, ReloadConfigUpdateDefaultFilterChain) {
       });
 
   new_config_helper.setLds("1");
-  test_server_->waitForCounter("listener_manager.listener_in_place_updated", Ge(1));
-  test_server_->waitForGauge("listener_manager.total_filter_chains_draining", Ge(1));
-
-  test_server_->waitForGauge("listener_manager.total_filter_chains_draining", Eq(0));
+  waitForInplaceUpdateDrained(1);
   // This connection should pick up the default filter chain.
   auto codec_client_default =
       makeHttpConnection(makeClientConnectionWithHost(lookupPort("http"), "lyft.com"));
@@ -1522,9 +1519,7 @@ TEST_P(QuicInplaceLdsIntegrationTest, ReloadConfigUpdateDefaultFilterChain) {
   });
 
   new_config_helper1.setLds("1");
-  test_server_->waitForCounter("listener_manager.listener_in_place_updated", Ge(2));
-  test_server_->waitForGauge("listener_manager.total_filter_chains_draining", Ge(1));
-  test_server_->waitForGauge("listener_manager.total_filter_chains_draining", Eq(0));
+  waitForInplaceUpdateDrained(2);
 
   makeRequestAndWaitForResponse(*codec_client_0);
   EXPECT_TRUE(codec_client_default->sawGoAway());
@@ -1544,9 +1539,7 @@ TEST_P(QuicInplaceLdsIntegrationTest, ReloadConfigUpdateDefaultFilterChain) {
       });
 
   new_config_helper2.setLds("1");
-  test_server_->waitForCounter("listener_manager.listener_in_place_updated", Ge(3));
-  test_server_->waitForGauge("listener_manager.total_filter_chains_draining", Ge(1));
-  test_server_->waitForGauge("listener_manager.total_filter_chains_draining", Eq(0));
+  waitForInplaceUpdateDrained(3);
 
   makeRequestAndWaitForResponse(*codec_client_0);
   codec_client_0->close();
@@ -1570,10 +1563,7 @@ TEST_P(QuicInplaceLdsIntegrationTest, EnableAndDisableEarlyData) {
                       &new_config_helper);
 
   new_config_helper.setLds("1");
-  test_server_->waitForCounter("listener_manager.listener_in_place_updated", Ge(1));
-  test_server_->waitForGauge("listener_manager.total_filter_chains_draining", Ge(1));
-
-  test_server_->waitForGauge("listener_manager.total_filter_chains_draining", Eq(0));
+  waitForInplaceUpdateDrained(1);
   // The 2nd connection should try to do 0-RTT but get rejected and QUICHE will transparently retry
   // the request after handshake completes.
   auto codec_client_2 = makeRawHttp3Connection(
@@ -1603,10 +1593,7 @@ TEST_P(QuicInplaceLdsIntegrationTest, EnableAndDisableResumption) {
                       &new_config_helper);
 
   new_config_helper.setLds("1");
-  test_server_->waitForCounter("listener_manager.listener_in_place_updated", Ge(1));
-  test_server_->waitForGauge("listener_manager.total_filter_chains_draining", Ge(1));
-
-  test_server_->waitForGauge("listener_manager.total_filter_chains_draining", Eq(0));
+  waitForInplaceUpdateDrained(1);
 
   auto codec_client_2 = makeRawHttp3Connection(
       makeClientConnectionWithHost(lookupPort("http"), "www.lyft.com"), std::nullopt,
